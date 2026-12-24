@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { apiRequest, buildQueryString } from '../api/client.ts'
+import { buildQueryString, cachedGet, peekCachedGet } from '../api/client.ts'
 import { StatusBadge } from '../components/StatusBadge.tsx'
 import type {
   EmploymentType,
@@ -27,42 +27,58 @@ export function JobsPage() {
   const [sortBy, setSortBy] = useState(searchParams.get('sortBy') ?? 'publishedAt')
   const [page, setPage] = useState(Number(searchParams.get('page') ?? '0') || 0)
 
-  const [categories, setCategories] = useState<JobCategoryResponse[]>([])
-  const [data, setData] = useState<PageResponse<JobPublicResponse> | null>(null)
-  const [loading, setLoading] = useState(true)
+  const jobsQueryPath = `/api/v1/jobs${buildQueryString({
+    keyword: searchParams.get('keyword'),
+    location: searchParams.get('location'),
+    categorySlug: searchParams.get('categorySlug'),
+    employmentType: searchParams.get('employmentType'),
+    workplaceType: searchParams.get('workplaceType'),
+    minSalary: searchParams.get('minSalary'),
+    skill: searchParams.get('skill'),
+    sortBy: searchParams.get('sortBy') ?? 'publishedAt',
+    sortDir: 'desc',
+    page: searchParams.get('page') ?? '0',
+    size: 12,
+  })}`
+
+  const [categories, setCategories] = useState<JobCategoryResponse[]>(
+    () => peekCachedGet<JobCategoryResponse[]>('/api/v1/jobs/categories') ?? [],
+  )
+  const [data, setData] = useState<PageResponse<JobPublicResponse> | null>(
+    () => peekCachedGet<PageResponse<JobPublicResponse>>(jobsQueryPath),
+  )
+  const [loading, setLoading] = useState(() => peekCachedGet(jobsQueryPath) === null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    apiRequest<JobCategoryResponse[]>('/api/v1/jobs/categories')
+    const controller = new AbortController()
+    cachedGet<JobCategoryResponse[]>('/api/v1/jobs/categories', {
+      ttlMs: 60_000,
+      signal: controller.signal,
+    })
       .then(setCategories)
-      .catch(() => setCategories([]))
+      .catch(() => {})
+    return () => controller.abort()
   }, [])
 
   useEffect(() => {
+    const controller = new AbortController()
     let active = true
-    setLoading(true)
-    const qs = buildQueryString({
-      keyword: searchParams.get('keyword'),
-      location: searchParams.get('location'),
-      categorySlug: searchParams.get('categorySlug'),
-      employmentType: searchParams.get('employmentType'),
-      workplaceType: searchParams.get('workplaceType'),
-      minSalary: searchParams.get('minSalary'),
-      skill: searchParams.get('skill'),
-      sortBy: searchParams.get('sortBy') ?? 'publishedAt',
-      sortDir: 'desc',
-      page: searchParams.get('page') ?? '0',
-      size: 12,
-    })
+    if (!peekCachedGet(jobsQueryPath)) {
+      setLoading(true)
+    }
 
-    apiRequest<PageResponse<JobPublicResponse>>(`/api/v1/jobs${qs}`)
+    cachedGet<PageResponse<JobPublicResponse>>(jobsQueryPath, {
+      ttlMs: 20_000,
+      signal: controller.signal,
+    })
       .then((res) => {
         if (!active) return
         setData(res)
         setError(null)
       })
       .catch((err: unknown) => {
-        if (!active) return
+        if (!active || controller.signal.aborted) return
         setError(err instanceof Error ? err.message : 'Failed to load jobs')
       })
       .finally(() => {
@@ -71,8 +87,9 @@ export function JobsPage() {
 
     return () => {
       active = false
+      controller.abort()
     }
-  }, [searchParams])
+  }, [jobsQueryPath])
 
   function applyFilters(nextPage = 0) {
     const next = new URLSearchParams()
@@ -216,13 +233,22 @@ export function JobsPage() {
         </div>
       </form>
 
-      {loading && <div className="card">Searching jobs...</div>}
+      {loading && !data && (
+        <div className="stack">
+          {[1, 2, 3].map((n) => (
+            <div key={n} className="card stack">
+              <div className="skeleton-line skeleton-title" />
+              <div className="skeleton-line skeleton-short" />
+            </div>
+          ))}
+        </div>
+      )}
       {error && <div className="alert alert-error">{error}</div>}
       {!loading && !error && data && data.content.length === 0 && (
         <div className="card">No published jobs match your filters.</div>
       )}
 
-      {!loading && data && data.content.length > 0 && (
+      {data && data.content.length > 0 && (
         <>
           <div className="stack">
             {data.content.map((job) => (

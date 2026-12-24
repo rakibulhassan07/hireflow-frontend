@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
-import { apiDownloadBlob, apiRequest, buildQueryString } from '../api/client.ts'
+import { apiDownloadBlob, apiRequest, buildQueryString, cachedGet } from '../api/client.ts'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { StatusBadge } from '../components/StatusBadge.tsx'
 import { safeExternalUrl } from '../utils/url.ts'
@@ -122,18 +122,21 @@ export function ProviderDashboardPage() {
     setError('')
     try {
       const [companiesRes, catsRes, jobsRes] = await Promise.all([
-        apiRequest<CompanyProviderResponse[]>('/api/v1/provider/companies'),
-        apiRequest<JobCategoryResponse[]>('/api/v1/jobs/categories'),
-        apiRequest<PageResponse<JobProviderResponse>>('/api/v1/provider/jobs?page=0&size=50'),
+        cachedGet<CompanyProviderResponse[]>('/api/v1/provider/companies', { ttlMs: 15_000 }),
+        cachedGet<JobCategoryResponse[]>('/api/v1/jobs/categories', { ttlMs: 60_000 }),
+        cachedGet<PageResponse<JobProviderResponse>>('/api/v1/provider/jobs?page=0&size=50', {
+          ttlMs: 15_000,
+        }),
       ])
       const companyList = Array.isArray(companiesRes) ? companiesRes : []
       const jobList = jobsRes?.content ?? []
       const primary = companyList[0] ?? null
       setCompany(primary)
       syncCompanyForm(primary)
-      if (primary) {
-        const hist = await apiRequest<CompanyVerificationResponse[]>(
+      if (primary && primary.verificationStatus !== 'UNVERIFIED') {
+        const hist = await cachedGet<CompanyVerificationResponse[]>(
           `/api/v1/provider/companies/${primary.id}/verifications`,
+          { ttlMs: 15_000 },
         ).catch(() => [])
         setVerifications(Array.isArray(hist) ? hist : [])
       } else {
@@ -141,15 +144,15 @@ export function ProviderDashboardPage() {
       }
       setCategories(Array.isArray(catsRes) ? catsRes.filter((c) => c.active) : [])
       setJobs(jobList)
-      if (jobList.length > 0 && selectedJobId === '') {
-        setSelectedJobId(jobList[0].id)
+      if (jobList.length > 0) {
+        setSelectedJobId((prev) => (prev === '' ? jobList[0].id : prev))
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load provider workspace.')
     } finally {
       setLoading(false)
     }
-  }, [selectedJobId, syncCompanyForm])
+  }, [syncCompanyForm])
 
   useEffect(() => {
     void loadWorkspace()

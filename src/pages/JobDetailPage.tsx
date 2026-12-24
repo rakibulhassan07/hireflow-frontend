@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { ApiError, apiRequest } from '../api/client.ts'
+import { ApiError, apiRequest, cachedGet, peekCachedGet } from '../api/client.ts'
 import { useAuth } from '../auth/AuthContext.tsx'
 import { StatusBadge } from '../components/StatusBadge.tsx'
 import type {
@@ -13,30 +13,36 @@ export function JobDetailPage() {
   const { jobIdOrSlug } = useParams<{ jobIdOrSlug: string }>()
   const { user, isAuthenticated } = useAuth()
 
-  const [job, setJob] = useState<JobPublicResponse | null>(null)
+  const jobPath = jobIdOrSlug ? `/api/v1/jobs/${encodeURIComponent(jobIdOrSlug)}` : ''
+  const [job, setJob] = useState<JobPublicResponse | null>(() =>
+    jobPath ? peekCachedGet<JobPublicResponse>(jobPath) : null,
+  )
   const [resumes, setResumes] = useState<ResumeResponse[]>([])
   const [selectedResumeId, setSelectedResumeId] = useState<string>('')
   const [coverLetter, setCoverLetter] = useState('')
   const [saved, setSaved] = useState(false)
   const [alreadyApplied, setAlreadyApplied] = useState(false)
 
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(() => (jobPath ? peekCachedGet(jobPath) === null : true))
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!jobIdOrSlug) return
+    if (!jobPath) return
+    const controller = new AbortController()
     let active = true
-    setLoading(true)
-    apiRequest<JobPublicResponse>(`/api/v1/jobs/${encodeURIComponent(jobIdOrSlug)}`)
+    if (!peekCachedGet(jobPath)) {
+      setLoading(true)
+    }
+    cachedGet<JobPublicResponse>(jobPath, { ttlMs: 20_000, signal: controller.signal })
       .then((res) => {
         if (!active) return
         setJob(res)
         setError(null)
       })
       .catch((err: unknown) => {
-        if (!active) return
+        if (!active || controller.signal.aborted) return
         setError(err instanceof Error ? err.message : 'Job not found')
       })
       .finally(() => {
@@ -45,26 +51,39 @@ export function JobDetailPage() {
 
     return () => {
       active = false
+      controller.abort()
     }
-  }, [jobIdOrSlug])
+  }, [jobPath])
 
   useEffect(() => {
     if (!job || user?.role !== 'APPLICANT') return
-    apiRequest<ResumeResponse[]>('/api/v1/applicants/me/resumes')
-      .then((list) => {
-        setResumes(list)
-        const def = list.find((r) => r.isDefault) ?? list[0]
-        if (def) setSelectedResumeId(String(def.id))
-      })
-      .catch(() => {})
-
-    apiRequest<{ content: ApplicationApplicantResponse[] }>('/api/v1/applicants/me/applications?size=50')
-      .then((page) => {
-        if (page.content.some((a) => a.jobId === job.id)) {
-          setAlreadyApplied(true)
-        }
-      })
-      .catch(() => {})
+    const controller = new AbortController()
+    Promise.all([
+      cachedGet<ResumeResponse[]>('/api/v1/applicants/me/resumes', {
+        ttlMs: 15_000,
+        signal: controller.signal,
+      }).catch(() => [] as ResumeResponse[]),
+      cachedGet<{ content: ApplicationApplicantResponse[] }>(
+        '/api/v1/applicants/me/applications?size=50',
+        { ttlMs: 15_000, signal: controller.signal },
+      ).catch(() => ({ content: [] as ApplicationApplicantResponse[] })),
+      cachedGet<{ content: Array<{ job: { id: number } }> }>(
+        '/api/v1/applicants/me/saved-jobs?size=50',
+        { ttlMs: 15_000, signal: controller.signal },
+      ).catch(() => ({ content: [] as Array<{ job: { id: number } }> })),
+    ]).then(([list, appsPage, savedPage]) => {
+      if (controller.signal.aborted) return
+      setResumes(list)
+      const def = list.find((r) => r.isDefault) ?? list[0]
+      if (def) setSelectedResumeId(String(def.id))
+      if (appsPage.content.some((a) => a.jobId === job.id)) {
+        setAlreadyApplied(true)
+      }
+      if (savedPage.content.some((s) => s.job?.id === job.id)) {
+        setSaved(true)
+      }
+    })
+    return () => controller.abort()
   }, [job, user?.role])
 
   async function toggleSave() {

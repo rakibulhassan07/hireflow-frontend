@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
-import { ApiError, apiDownloadBlob, apiRequest } from '../api/client.ts'
+import { ApiError, apiDownloadBlob, apiRequest, cachedGet } from '../api/client.ts'
 import { useAuth } from '../auth/AuthContext.tsx'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { StatusBadge } from '../components/StatusBadge.tsx'
@@ -140,20 +140,26 @@ export function ApplicantDashboardPage() {
     setError('')
     try {
       const [profileRes, resumesRes, appsRes, savedRes, interviewsRes] = await Promise.all([
-        apiRequest<ApplicantProfileResponse>('/api/v1/applicants/me/profile').catch((err: unknown) => {
-          if (err instanceof ApiError && err.status === 404) {
-            return null
-          }
-          throw err
-        }),
-        apiRequest<ResumeResponse[]>('/api/v1/applicants/me/resumes').catch(() => []),
-        apiRequest<PageResponse<ApplicationApplicantResponse>>(
+        cachedGet<ApplicantProfileResponse>('/api/v1/applicants/me/profile', { ttlMs: 15_000 }).catch(
+          (err: unknown) => {
+            if (err instanceof ApiError && err.status === 404) {
+              return null
+            }
+            throw err
+          },
+        ),
+        cachedGet<ResumeResponse[]>('/api/v1/applicants/me/resumes', { ttlMs: 15_000 }).catch(
+          () => [],
+        ),
+        cachedGet<PageResponse<ApplicationApplicantResponse>>(
           '/api/v1/applicants/me/applications?page=0&size=50',
+          { ttlMs: 15_000 },
         ),
-        apiRequest<PageResponse<SavedJobResponse>>(
+        cachedGet<PageResponse<SavedJobResponse>>(
           '/api/v1/applicants/me/saved-jobs?page=0&size=50',
+          { ttlMs: 15_000 },
         ),
-        apiRequest<InterviewResponse[]>('/api/v1/applicants/me/interviews'),
+        cachedGet<InterviewResponse[]>('/api/v1/applicants/me/interviews', { ttlMs: 15_000 }),
       ])
       setProfile(profileRes)
       syncProfileForm(profileRes)

@@ -1,28 +1,36 @@
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { apiRequest } from '../api/client.ts'
+import { cachedGet, peekCachedGet } from '../api/client.ts'
 import { StatusBadge } from '../components/StatusBadge.tsx'
 import { safeExternalUrl } from '../utils/url.ts'
 import type { CompanyPublicResponse } from '../types/api.ts'
 
 export function CompanyPublicPage() {
   const { companySlug } = useParams<{ companySlug: string }>()
-  const [company, setCompany] = useState<CompanyPublicResponse | null>(null)
-  const [loading, setLoading] = useState(true)
+  const companyPath = companySlug ? `/api/v1/companies/${encodeURIComponent(companySlug)}` : ''
+  const [company, setCompany] = useState<CompanyPublicResponse | null>(() =>
+    companyPath ? peekCachedGet<CompanyPublicResponse>(companyPath) : null,
+  )
+  const [loading, setLoading] = useState(() =>
+    companyPath ? peekCachedGet(companyPath) === null : true,
+  )
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!companySlug) return
+    if (!companyPath) return
+    const controller = new AbortController()
     let active = true
-    setLoading(true)
-    apiRequest<CompanyPublicResponse>(`/api/v1/companies/${encodeURIComponent(companySlug)}`)
+    if (!peekCachedGet(companyPath)) {
+      setLoading(true)
+    }
+    cachedGet<CompanyPublicResponse>(companyPath, { ttlMs: 30_000, signal: controller.signal })
       .then((res) => {
         if (!active) return
         setCompany(res)
         setError(null)
       })
       .catch((err: unknown) => {
-        if (!active) return
+        if (!active || controller.signal.aborted) return
         setError(err instanceof Error ? err.message : 'Company not found')
       })
       .finally(() => {
@@ -30,8 +38,9 @@ export function CompanyPublicPage() {
       })
     return () => {
       active = false
+      controller.abort()
     }
-  }, [companySlug])
+  }, [companyPath])
 
   if (loading) return <div className="card">Loading company profile...</div>
   if (error || !company) return <div className="alert alert-error">{error ?? 'Company not found'}</div>

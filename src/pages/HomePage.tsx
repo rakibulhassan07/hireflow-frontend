@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { apiRequest, buildQueryString } from '../api/client.ts'
+import { buildQueryString, cachedGet, peekCachedGet } from '../api/client.ts'
 import { StatusBadge } from '../components/StatusBadge.tsx'
 import type { JobCategoryResponse, JobPublicResponse, PageResponse, WorkplaceType } from '../types/api.ts'
 
@@ -10,17 +10,29 @@ export function HomePage() {
   const [location, setLocation] = useState('')
   const [workplaceType, setWorkplaceType] = useState<WorkplaceType | ''>('')
 
-  const [categories, setCategories] = useState<JobCategoryResponse[]>([])
-  const [recentJobs, setRecentJobs] = useState<JobPublicResponse[]>([])
-  const [loading, setLoading] = useState(true)
+  const categoriesPath = '/api/v1/jobs/categories'
+  const recentJobsPath = '/api/v1/jobs?size=6&sortBy=publishedAt&sortDir=desc'
+
+  const [categories, setCategories] = useState<JobCategoryResponse[]>(
+    () => peekCachedGet<JobCategoryResponse[]>(categoriesPath) ?? [],
+  )
+  const [recentJobs, setRecentJobs] = useState<JobPublicResponse[]>(
+    () => peekCachedGet<PageResponse<JobPublicResponse>>(recentJobsPath)?.content ?? [],
+  )
+  const [loading, setLoading] = useState(
+    () => peekCachedGet<PageResponse<JobPublicResponse>>(recentJobsPath) === null,
+  )
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
+    const controller = new AbortController()
     let active = true
-    setLoading(true)
     Promise.all([
-      apiRequest<JobCategoryResponse[]>('/api/v1/jobs/categories'),
-      apiRequest<PageResponse<JobPublicResponse>>('/api/v1/jobs?size=6&sortBy=publishedAt&sortDir=desc'),
+      cachedGet<JobCategoryResponse[]>(categoriesPath, { ttlMs: 60_000, signal: controller.signal }),
+      cachedGet<PageResponse<JobPublicResponse>>(recentJobsPath, {
+        ttlMs: 20_000,
+        signal: controller.signal,
+      }),
     ])
       .then(([cats, jobsPage]) => {
         if (!active) return
@@ -29,7 +41,7 @@ export function HomePage() {
         setError(null)
       })
       .catch((err: unknown) => {
-        if (!active) return
+        if (!active || controller.signal.aborted) return
         setError(err instanceof Error ? err.message : 'Unable to load open jobs')
       })
       .finally(() => {
@@ -38,6 +50,7 @@ export function HomePage() {
 
     return () => {
       active = false
+      controller.abort()
     }
   }, [])
 
@@ -116,7 +129,17 @@ export function HomePage() {
           <Link to="/jobs">View all openings</Link>
         </div>
 
-        {loading && <div className="card">Loading published jobs...</div>}
+        {loading && recentJobs.length === 0 && (
+          <div className="grid-2">
+            {[1, 2].map((n) => (
+              <div key={n} className="card stack">
+                <div className="skeleton-line skeleton-title" />
+                <div className="skeleton-line skeleton-short" />
+                <div className="skeleton-line" />
+              </div>
+            ))}
+          </div>
+        )}
         {error && <div className="alert alert-error">{error}</div>}
         {!loading && !error && recentJobs.length === 0 && (
           <div className="card">

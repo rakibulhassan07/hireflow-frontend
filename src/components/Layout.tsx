@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
-import { apiRequest } from '../api/client.ts'
+import { cachedGet } from '../api/client.ts'
 import { useAuth } from '../auth/AuthContext.tsx'
 
 export function Layout({ children }: { children?: ReactNode }) {
@@ -14,7 +14,11 @@ export function Layout({ children }: { children?: ReactNode }) {
       setUnreadCount(0)
       return
     }
-    apiRequest<{ unreadCount: number }>('/api/v1/notifications/unread-count')
+    const controller = new AbortController()
+    cachedGet<{ unreadCount: number }>('/api/v1/notifications/unread-count', {
+      ttlMs: 30_000,
+      signal: controller.signal,
+    })
       .then((res) => {
         if (active) {
           setUnreadCount(res.unreadCount)
@@ -25,6 +29,7 @@ export function Layout({ children }: { children?: ReactNode }) {
       })
     return () => {
       active = false
+      controller.abort()
     }
   }, [isAuthenticated, user?.id])
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { apiRequest, buildQueryString } from '../api/client.ts'
+import { apiRequest, buildQueryString, cachedGet } from '../api/client.ts'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { StatusBadge } from '../components/StatusBadge.tsx'
 import type {
@@ -41,11 +41,15 @@ export function AdminDashboardPage() {
 
   // Filters & drafts
   const [userKeyword, setUserKeyword] = useState('')
+  const [debouncedUserKeyword, setDebouncedUserKeyword] = useState('')
   const [userRole, setUserRole] = useState<RoleType | ''>('')
   const [userStatus, setUserStatus] = useState<AccountStatus | ''>('')
   const [reportFilter, setReportFilter] = useState<ReportStatus | ''>('')
   const [newCategoryName, setNewCategoryName] = useState('')
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({})
+
+  const [companiesLoaded, setCompaniesLoaded] = useState(false)
+  const [auditLoaded, setAuditLoaded] = useState(false)
 
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -53,60 +57,144 @@ export function AdminDashboardPage() {
   const [feedback, setFeedback] = useState('')
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null)
 
-  const loadCore = useCallback(async () => {
-    setLoading(true)
-    setError('')
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedUserKeyword(userKeyword.trim())
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [userKeyword])
+
+  const loadDashboard = useCallback(async (force = false) => {
     try {
-      const [dashRes, compRes, jobsRes, catRes, repRes, auditRes] = await Promise.all([
-        apiRequest<AdminDashboardResponse>('/api/v1/admin/dashboard'),
-        apiRequest<PageResponse<CompanyProviderResponse>>(
-          `/api/v1/admin/companies${buildQueryString({ status: companyStatusFilter, page: 0, size: 50 })}`,
-        ),
-        apiRequest<PageResponse<JobProviderResponse>>(
-          '/api/v1/admin/jobs/pending?page=0&size=50',
-        ),
-        apiRequest<JobCategoryResponse[]>('/api/v1/admin/jobs/categories'),
-        apiRequest<PageResponse<ReportResponse>>(
-          `/api/v1/admin/reports${buildQueryString({ status: reportFilter, page: 0, size: 50 })}`,
-        ),
-        apiRequest<PageResponse<AuditLogResponse>>('/api/v1/admin/audit-logs?page=0&size=20'),
-      ])
+      const dashRes = await cachedGet<AdminDashboardResponse>('/api/v1/admin/dashboard', {
+        ttlMs: 15_000,
+        force,
+      })
       setDashboard(dashRes)
-      setCompanies(compRes?.content ?? [])
-      setPendingJobs(jobsRes?.content ?? [])
-      setCategories(Array.isArray(catRes) ? catRes : [])
-      setReports(repRes?.content ?? [])
-      setAuditLogs(auditRes?.content ?? [])
+      setError('')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load admin console.')
     } finally {
       setLoading(false)
     }
-  }, [companyStatusFilter, reportFilter])
+  }, [])
 
-  const loadUsers = useCallback(async () => {
+  const loadUsers = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const qs = buildQueryString({
+          keyword: debouncedUserKeyword,
+          role: userRole,
+          status: userStatus,
+          page: 0,
+          size: 50,
+        })
+        const res = await cachedGet<PageResponse<UserResponse>>(`/api/v1/admin/users${qs}`, {
+          ttlMs: 15_000,
+          signal,
+        })
+        setUsers(res.content)
+      } catch (err) {
+        if (signal?.aborted) return
+        setError(err instanceof Error ? err.message : 'Failed to load users.')
+      }
+    },
+    [debouncedUserKeyword, userRole, userStatus],
+  )
+
+  const loadCompanies = useCallback(
+    async (force = false) => {
+      try {
+        const res = await cachedGet<PageResponse<CompanyProviderResponse>>(
+          `/api/v1/admin/companies${buildQueryString({ status: companyStatusFilter, page: 0, size: 50 })}`,
+          { ttlMs: 15_000, force },
+        )
+        setCompanies(res?.content ?? [])
+        setCompaniesLoaded(true)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load companies.')
+      }
+    },
+    [companyStatusFilter],
+  )
+
+  const loadJobsAndCategories = useCallback(async (force = false) => {
     try {
-      const qs = buildQueryString({
-        keyword: userKeyword.trim(),
-        role: userRole,
-        status: userStatus,
-        page: 0,
-        size: 50,
-      })
-      const res = await apiRequest<PageResponse<UserResponse>>(`/api/v1/admin/users${qs}`)
-      setUsers(res.content)
+      const [jobsRes, catRes] = await Promise.all([
+        cachedGet<PageResponse<JobProviderResponse>>('/api/v1/admin/jobs/pending?page=0&size=50', {
+          ttlMs: 15_000,
+          force,
+        }),
+        cachedGet<JobCategoryResponse[]>('/api/v1/admin/jobs/categories', {
+          ttlMs: 30_000,
+          force,
+        }),
+      ])
+      setPendingJobs(jobsRes?.content ?? [])
+      setCategories(Array.isArray(catRes) ? catRes : [])
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load users.')
+      setError(err instanceof Error ? err.message : 'Failed to load jobs and categories.')
     }
-  }, [userKeyword, userRole, userStatus])
+  }, [])
+
+  const loadReports = useCallback(
+    async (force = false) => {
+      try {
+        const repRes = await cachedGet<PageResponse<ReportResponse>>(
+          `/api/v1/admin/reports${buildQueryString({ status: reportFilter, page: 0, size: 50 })}`,
+          { ttlMs: 15_000, force },
+        )
+        setReports(repRes?.content ?? [])
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load reports.')
+      }
+    },
+    [reportFilter],
+  )
+
+  const loadAuditLogs = useCallback(async (force = false) => {
+    try {
+      const auditRes = await cachedGet<PageResponse<AuditLogResponse>>(
+        '/api/v1/admin/audit-logs?page=0&size=20',
+        { ttlMs: 15_000, force },
+      )
+      setAuditLogs(auditRes?.content ?? [])
+      setAuditLoaded(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load audit logs.')
+    }
+  }, [])
+
+  const loadCore = useCallback(async () => {
+    await loadDashboard(true)
+    if (tab === 'audit') {
+      await loadAuditLogs(true)
+    } else if (tab === 'companies') {
+      await loadCompanies(true)
+    } else if (tab === 'jobs') {
+      await loadJobsAndCategories(true)
+    } else if (tab === 'reports') {
+      await loadReports(true)
+    }
+  }, [loadAuditLogs, loadCompanies, loadDashboard, loadJobsAndCategories, loadReports, tab])
 
   useEffect(() => {
-    void loadCore()
-  }, [loadCore])
+    void loadDashboard()
+  }, [loadDashboard])
 
   useEffect(() => {
-    void loadUsers()
-  }, [loadUsers])
+    if (tab !== 'users') return
+    const controller = new AbortController()
+    void loadUsers(controller.signal)
+    return () => controller.abort()
+  }, [tab, loadUsers])
+
+  useEffect(() => {
+    if (tab === 'companies') void loadCompanies()
+    else if (tab === 'jobs') void loadJobsAndCategories()
+    else if (tab === 'reports') void loadReports()
+    else if (tab === 'audit') void loadAuditLogs()
+  }, [tab, loadCompanies, loadJobsAndCategories, loadReports, loadAuditLogs])
 
   const handleUserStatus = async (userId: number, accountStatus: AccountStatus, reason: string) => {
     setBusy(true)
@@ -294,11 +382,14 @@ export function AdminDashboardPage() {
         {(
           [
             ['overview', 'Overview'],
-            ['users', `Users (${users.length})`],
-            ['companies', `Companies (${companies.length})`],
-            ['jobs', `Jobs & Categories (${pendingJobs.length})`],
-            ['reports', `Reports (${reports.length})`],
-            ['audit', `Audit Logs (${auditLogs.length})`],
+            ['users', `Users (${users.length > 0 ? users.length : (dashboard?.totalUsers ?? 0)})`],
+            [
+              'companies',
+              `Companies (${companiesLoaded ? companies.length : (dashboard?.totalCompanies ?? 0)})`,
+            ],
+            ['jobs', `Jobs & Categories (${dashboard?.pendingJobs ?? pendingJobs.length})`],
+            ['reports', `Reports (${dashboard?.openReports ?? reports.length})`],
+            ['audit', auditLoaded ? `Audit Logs (${auditLogs.length})` : 'Audit Logs'],
           ] as [AdminTab, string][]
         ).map(([key, label]) => (
           <button

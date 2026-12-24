@@ -455,3 +455,28 @@ a:hover {
   color: var(--text-muted);
   font-size: 0.88rem;
 }
+
+@keyframes skeleton-pulse {
+  0%, 100% {
+    opacity: 0.6;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.skeleton-line {
+  height: 0.95rem;
+  border-radius: var(--radius-sm);
+  background: var(--border);
+  animation: skeleton-pulse 1.3s ease-in-out infinite;
+}
+
+.skeleton-title {
+  height: 1.3rem;
+  width: 60%;
+}
+
+.skeleton-short {
+  width: 40%;
+}

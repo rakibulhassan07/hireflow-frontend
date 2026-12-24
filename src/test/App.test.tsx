@@ -1,9 +1,10 @@
+import { StrictMode } from 'react'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { AuthProvider } from '../auth/AuthContext.tsx'
-import { setAuthToken } from '../api/client.ts'
+import { cachedGet, setAuthToken } from '../api/client.ts'
 import { AppRoutes } from '../App.tsx'
 
 function mockJsonResponse(body: unknown, status = 200): Response {
@@ -203,7 +204,7 @@ describe('HireFlow Frontend', () => {
 
     renderApp(['/register'])
 
-    await user.type(screen.getByLabelText('First Name'), 'Alan')
+    await user.type(await screen.findByLabelText('First Name'), 'Alan')
     await user.type(screen.getByLabelText('Last Name'), 'Turing')
     await user.type(screen.getByLabelText('Email'), 'new@example.com')
     await user.type(screen.getByLabelText(/Password/), 'StrongPass123!')
@@ -434,7 +435,7 @@ describe('HireFlow Frontend', () => {
     expect(await screen.findByText('rakibs')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Approve & Verify' })).toBeInTheDocument()
 
-    const auditTab = screen.getByRole('tab', { name: 'Audit Logs (1)' })
+    const auditTab = screen.getByRole('tab', { name: /^Audit Logs/ })
     await user.click(auditTab)
     expect(await screen.findByRole('button', { name: 'Keep Latest 20 (Delete Others)' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Delete' }))
@@ -518,5 +519,78 @@ describe('HireFlow Frontend', () => {
 
     expect(await screen.findByText('Skill added.')).toBeInTheDocument()
     expect(screen.getByText('Spring Boot')).toBeInTheDocument()
+  })
+
+  it('deduplicates concurrent GETs and serves cached reads within TTL', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      mockJsonResponse([{ id: 1, name: 'Engineering', slug: 'engineering', active: true }]),
+    )
+
+    const [a, b] = await Promise.all([
+      cachedGet('/api/v1/jobs/categories', { ttlMs: 30_000 }),
+      cachedGet('/api/v1/jobs/categories', { ttlMs: 30_000 }),
+    ])
+    const c = await cachedGet('/api/v1/jobs/categories', { ttlMs: 30_000 })
+
+    expect(a).toEqual(b)
+    expect(c).toEqual(a)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('survives React StrictMode double-mount abort without throwing signal aborted error', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.includes('/api/v1/jobs/categories')) {
+        return mockJsonResponse([{ id: 1, name: 'Engineering', slug: 'engineering', active: true }])
+      }
+      if (url.includes('/api/v1/jobs')) {
+        return mockJsonResponse({
+          content: [
+            {
+              id: 77,
+              title: 'StrictMode Verified Role',
+              slug: 'strictmode-verified-role',
+              description: 'Works under StrictMode',
+              responsibilities: null,
+              requirements: null,
+              qualifications: null,
+              employmentType: 'FULL_TIME',
+              workplaceType: 'REMOTE',
+              minExperienceYears: 1,
+              maxExperienceYears: 3,
+              salaryMin: 70000,
+              salaryMax: 100000,
+              salaryCurrency: 'USD',
+              salaryVisible: true,
+              location: 'Remote',
+              vacancies: 1,
+              applicationDeadline: null,
+              publishedAt: '2026-12-01T00:00:00Z',
+              categoryName: 'Engineering',
+              categorySlug: 'engineering',
+              companyName: 'Acme',
+              companySlug: 'acme',
+              companyVerified: true,
+              skills: ['React'],
+            },
+          ],
+          page: { size: 6, number: 0, totalElements: 1, totalPages: 1 },
+        })
+      }
+      return mockJsonResponse({}, 404)
+    })
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/']}>
+          <AuthProvider>
+            <AppRoutes />
+          </AuthProvider>
+        </MemoryRouter>
+      </StrictMode>,
+    )
+
+    expect(await screen.findByText('StrictMode Verified Role')).toBeInTheDocument()
+    expect(screen.queryByText(/aborted/i)).not.toBeInTheDocument()
   })
 })
